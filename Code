@@ -1,0 +1,218 @@
+clc
+clear all
+close all
+
+%% Simulation parameters
+MC =10;
+mu_mcc      = 0.2526;   % MCC step size
+mu_mcc_vc   = 0.2648;   % MCC-VC step size
+mu_ehcaf    = 0.3950;   % EHCAF step size (may need retuning)
+mu_ehcaf_vc = 0.3950;   % EHCAF-VC step size (may need retuning)
+mu_mvc      = 0.0158;  % MVC step size
+mu_mvc_vc   = 0.0158;  % MVC-VC step size
+
+% --- rational EHCAF step size (you can tune this) ---
+mu5 = 0.0;           % step size for rational EHCAF
+
+%% EHCAF parameters
+alpha = 6;    % EHCAF shape param
+lam   = 1.5;  % EHCAF scale
+
+%% Kernel / RFF settings
+sigma_rff = 1e-2;   % RFF kernel width
+
+%% Unknown channel (row vector to match h_x')
+h_true = 0.25 .* [-1;1;-1;1;-1;1;-1;1;-1;1;-1;1;-1;1;-1;1]';  % 1 x D
+
+%% iterations
+N = 10000;
+
+%% Preallocate MSD arrays
+msd_mcc      = zeros(MC, N);
+msd_mcc_vc   = zeros(MC, N);
+msd_ehcaf    = zeros(MC, N);
+msd_ehcaf_vc = zeros(MC, N);
+msd_mvc      = zeros(MC, N);
+msd_mvc_vc   = zeros(MC, N);
+msd_rational = zeros(MC, N);   % <<< added rational MSD
+
+%% Main Monte Carlo loop
+for mc = 1:MC
+    fprintf("MC run %d/%d\n", mc, MC);
+
+    %% Input signal
+    x = randn(1,N);                 % Input samples
+    S = var(x);
+    SNR = 25;                       % SNR (dB)
+    n = 4;                          % time-domain filter order
+    h1 = toeplitz([x(1) zeros(1,n-1)], x);  % n x N
+
+    %% Kernel feature mapping (Random Fourier Features)
+    D = length(h_true);             % dimension in RKHS (matches h_true)
+    w = mvnrnd(zeros(n,1), (1/(sigma_rff^2))*eye(n), D);  % D x n
+    b = rand(D,1)*2*pi;             % D x 1
+    % use implicit expansion; if older MATLAB, replace with bsxfun:
+    phi_x = sqrt(2/D) * cos(w*h1 + b);   % D x N
+
+    %% Noise: Gaussian mixture (as you provided)
+    Noise_amp = sqrt(S/(10^(SNR/10)));
+    mean1 = 1.5; variance1 = 0.6;
+     A_k = sqrt(variance1).*randn(1,N) + mean1;
+    U = rand(1, length(x)) - 0.5;                 % Uniform(2, 5)
+   % A_k = sqrt(variance1) .* (-sign(U) .* log(1 - 2*abs(U))) + mean1;
+    a = 2;
+    b = 3;
+    %A_k = a + (b-a)*rand(1, length(x));
+    q = 0.1;                                      % prob of large impulse
+    a_k = rand(1,N) < q;                          % binary mask
+    mean2 = 1.5; variance2 = 1000;
+    B_k = sqrt(variance2).*randn(1,N) + mean2;    % heavy component
+    Noise_sample = Noise_amp .* ((1 - a_k).*A_k + a_k.*B_k);
+
+    %% Initialize adaptive weights (row vectors)
+    h_mcc       = zeros(1,D);
+    h_mcc_vc    = zeros(1,D);
+    h_ehcaf     = zeros(1,D);
+    h_ehcaf_vc  = zeros(1,D);
+    h_mvc       = zeros(1,D);
+    h_mvc_vc    = zeros(1,D);
+
+    % --- rational EHCAF weights (row vector) ---
+    h_rational = zeros(1,D);
+
+    %% VC history (unbounded, same style as you used)
+    e_dic_mcc_vc = [];
+    e_dic_ehcaf_vc = [];
+    e_dic_mvc_vc = [];
+    c_mcc_vc = 0;
+    c_ehcaf_vc = 0;
+    c_mvc_vc = 0;
+
+    % --- rational EHCAF VC / history ---
+    e_dic_ehcaf_rat = [];
+    c_ehcaf_rat = 0;
+
+    %% MCC/EHCAF kernel width (b2) and MVC tau
+    b2 = 1;      % bandwidth used inside MCC/EHCAF exp(...)
+    tau = 0.125; % MVC parameter
+
+    %% Training loop
+    for i = 1:N
+
+        %% desired signal (kernel domain)
+        d(i) = sum(phi_x(:,i) .* h_true') + Noise_sample(i);
+
+        %% ===== MCC =====
+        y_mcc(i) = sum(phi_x(:,i) .* h_mcc');
+        e_mcc(i) = d(i) - y_mcc(i);
+        % standard MCC (non-recursive)
+        h_mcc = h_mcc + mu_mcc * exp(-(e_mcc(i)^2)/(2*b2^2)) * e_mcc(i) * phi_x(:,i)';
+
+        %% ===== MCC-VC =====
+        y_mcc_vc(i) = sum(phi_x(:,i) .* h_mcc_vc');
+        e_mcc_vc(i) = d(i) - y_mcc_vc(i);
+        e_shift = e_mcc_vc(i) - c_mcc_vc;
+        h_mcc_vc = h_mcc_vc + mu_mcc_vc * (e_shift) * exp(-(e_shift^2)/(2*b2^2)) * phi_x(:,i)';
+        e_dic_mcc_vc = [e_mcc_vc(i), e_dic_mcc_vc];
+        c_mcc_vc = median(abs(e_dic_mcc_vc),'all');
+
+        %% ===== EHCAF (correct cosh/sinh + alpha form) =====
+        y_ehcaf(i) = sum(phi_x(:,i) .* h_ehcaf');
+        e_ehcaf(i) = d(i) - y_ehcaf(i);
+
+        ch = cosh(lam * e_ehcaf(i));
+        sh = sinh(lam * e_ehcaf(i));
+        ach = abs(ch) + 1e-12;                       % avoid exact zero
+        abs_ch_pow = ach.^alpha;
+
+        % Correct EHCAF instant gradient function f(e) (paper's form)
+        % f(e) = exp(-|cosh(λ e)|^α) * sinh(λ e) * |cosh(λ e)|^(α-1) * sign(cosh(λ e))
+        g_ehcaf = exp(-abs_ch_pow) .* sh .* (ach.^(alpha - 1)) .* sign(ch);
+
+        % weight update (h are row vectors, phi_x(:,i)' is 1xD)
+        h_ehcaf = h_ehcaf + mu_ehcaf * g_ehcaf * phi_x(:,i)';
+
+        %% ===== EHCAF-VC (centered) =====
+        y_ehcaf_vc(i) = sum(phi_x(:,i) .* h_ehcaf_vc');
+        e_ehcaf_vc(i) = d(i) - y_ehcaf_vc(i);
+        e_c = e_ehcaf_vc(i) - c_ehcaf_vc;
+        ch_c = cosh(lam * e_c);
+        sh_c = sinh(lam * e_c);
+        ach_c = abs(ch_c) + 1e-12;
+        abs_ch_c_pow = ach_c.^alpha;
+
+        g_ehcaf_vc = exp(-abs_ch_c_pow) .* sh_c .* (ach_c.^(alpha - 1)) .* sign(ch_c);
+        h_ehcaf_vc = h_ehcaf_vc + mu_ehcaf_vc * g_ehcaf_vc * phi_x(:,i)';
+
+        e_dic_ehcaf_vc = [e_ehcaf_vc(i), e_dic_ehcaf_vc];
+        c_ehcaf_vc = median(abs(e_dic_ehcaf_vc),'all');
+
+        %% ===== MVC =====
+        y_mvc(i) = sum(phi_x(:,i) .* h_mvc');
+        e_mvc(i) = d(i) - y_mvc(i);
+        % MVC update using (tau + e^2) denominator (not squared)
+        h_mvc = h_mvc + mu_mvc * (e_mvc(i)) / (tau + e_mvc(i)^2).^2 * phi_x(:,i)';
+
+        %% ===== MVC-VC =====
+        y_mvc_vc(i) = sum(phi_x(:,i) .* h_mvc_vc');
+        e_mvc_vc(i) = d(i) - y_mvc_vc(i);
+        e_shift_mvc = e_mvc_vc(i) - c_mvc_vc;
+        h_mvc_vc = h_mvc_vc + mu_mvc_vc * (e_shift_mvc) / (tau + e_shift_mvc^2).^2 * phi_x(:,i)';
+        e_dic_mvc_vc = [e_mvc_vc(i), e_dic_mvc_vc];
+        c_mvc_vc = median(abs(e_dic_mvc_vc),'all');
+
+        %% ===== EHCAF - Rational form (your requested code, corrected) =====
+        % Compute error for rational EHCAF (use row-vector * column)
+        e5 = d(i) - h_rational * phi_x(:,i);   % scalar
+
+        % update history (prepend newest error for median-center like others)
+        e_dic_ehcaf_rat = [e5, e_dic_ehcaf_rat];  % Prepend new error for rational form
+        c_ehcaf_rat = median(abs(e_dic_ehcaf_rat),'all');  % Median of absolute errors as center
+
+        % centered error
+        e_c3 = e5 - c_ehcaf_rat;  % Centered error for rational
+
+        % rational EHCAF gradient computation (scalar)
+        cosh_val = cosh(lam * e_c3);
+        sinh_val = sinh(lam * e_c3);
+        abs_cosh = abs(cosh_val) + 1e-12;            % avoid exact zero
+        abs_cosh_pow = abs_cosh^alpha;
+
+        % denominator (stabilized)
+        denom = (1 + tau * abs_cosh_pow)^2 + 1e-8;
+
+        % gradient (g5) follows from your formula (scalar)
+        g5 = (tau * alpha * lam * sinh_val * abs_cosh^(alpha - 1)) / denom;
+
+        % weight update (h_rational is 1 x D, phi_x(:,i)' is 1 x D)
+        h_rational = h_rational + mu5 * g5 * phi_x(:,i)';
+
+        %% ===== MSD computation =====
+        msd_mcc(mc,i)      = (h_true - h_mcc)      * (h_true - h_mcc)';      % scalar
+        msd_mcc_vc(mc,i)   = (h_true - h_mcc_vc)   * (h_true - h_mcc_vc)';   % scalar
+        msd_ehcaf(mc,i)    = (h_true - h_ehcaf)    * (h_true - h_ehcaf)';    % scalar
+        msd_ehcaf_vc(mc,i) = (h_true - h_ehcaf_vc) * (h_true - h_ehcaf_vc)'; % scalar
+        msd_mvc(mc,i)      = (h_true - h_mvc)      * (h_true - h_mvc)';      % scalar
+        msd_mvc_vc(mc,i)   = (h_true - h_mvc_vc)   * (h_true - h_mvc_vc)';   % scalar
+        msd_rational(mc,i) = (h_true - h_rational) * (h_true - h_rational)'; % scalar
+
+    end
+end
+
+%% ===== MSD Plots =====
+figure
+semilogy(mean(msd_mcc),      'b-o',  'LineWidth', 1.5, 'MarkerIndices',1:500:N); hold on;
+semilogy(mean(msd_mcc_vc),   'm-s',  'LineWidth', 1.5, 'MarkerIndices',1:500:N);
+semilogy(mean(msd_ehcaf),    'r-^',  'LineWidth', 1.5, 'MarkerIndices',1:500:N);
+semilogy(mean(msd_ehcaf_vc), 'k-d',  'LineWidth', 1.5, 'MarkerIndices',1:500:N);
+semilogy(mean(msd_mvc),      'g-+',  'LineWidth', 1.5, 'MarkerIndices',1:500:N);
+semilogy(mean(msd_mvc_vc),   'c-*',  'LineWidth', 1.5, 'MarkerIndices',1:500:N);
+semilogy(mean(msd_rational), 'y--',  'LineWidth', 1.5, 'MarkerIndices',1:500:N); % rational EHCAF
+
+xlabel('Number of Iterations')
+ylabel('MSD')
+legend('MCC', 'MCC-VC', 'EHCAF', 'EHCAF-VC', 'MVC', 'MVC-VC', 'EHCAF-Rational', ...
+       'Location','northeast')
+grid on
+%title('Non-Recursive Kernel Adaptive Filters (Uniform noise)')
+exportgraphics(gcf,'MSD_plot2.eps','ContentType','vector');
